@@ -1,10 +1,13 @@
 -- evilware by 6vi1 / vamp
+-- playground v45 extras: misc lighting/fps, client unlock, real desync
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+local UserSettings = UserSettings()
 
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
@@ -36,12 +39,26 @@ local l3FireConnection = nil
 local desyncActive = false
 local desyncGhostModel = nil
 local desyncHeartbeatConnection = nil
+local desyncRenderConnection = nil
+local desyncFrozenCF = nil
+local desyncLocalCF = nil
+local desyncSleepCounter = 0
 local guardSpeedHolding = false
+local fpsBoostConn = nil
+local unlockPersistConn = nil
+local wornUnlocks = {}
+local lightingSnapshot = nil
+
+local Assets = ReplicatedStorage:FindFirstChild("Assets")
+local UNLOCK_CATEGORIES = { "Shirts", "Pants", "Hats", "Facewear", "Accessories", "Hairs", "Shoes", "FacePaint" }
+
+local _sethiddenprop = (typeof(sethiddenproperty) == "function" and sethiddenproperty) or nil
+local _setfflag = (typeof(setfflag) == "function" and setfflag) or nil
 
 -- Window
 local Window = Library:CreateWindow({
 	Title = "vampware",
-	Footer = "version: 2.0 | 6vi1 / vamp",
+	Footer = "version: 2.1 | 6vi1 / vamp",
 	Icon = nil,
 	NotifySide = "Right",
 	ShowCustomCursor = true,
@@ -50,6 +67,7 @@ local Window = Library:CreateWindow({
 local Tabs = {
 	Movement = Window:AddTab("Movement", "move"),
 	Cheats = Window:AddTab("Cheats", "zap"),
+	Unlock = Window:AddTab("Unlock", "shirt"),
 	Misc = Window:AddTab("Misc", "sparkles"),
 	["OVR Spoof"] = Window:AddTab("OVR Spoof", "award"),
 	Credits = Window:AddTab("Credits", "heart"),
@@ -325,8 +343,15 @@ local CheatsGroup = Tabs.Cheats:AddLeftGroupbox("Cheats")
 CheatsGroup:AddToggle("DesyncEnabled", {
 	Text = "Desync",
 	Default = false,
-	Tooltip = "Enable desync. Turn on then use keybind to toggle desync on/off.",
+	Tooltip = "CFrame freeze: others see the red ghost. You still move locally.",
 }):AddKeyPicker("DesyncKeybind", { Default = "G", NoUI = false, Text = "Desync toggle" })
+
+CheatsGroup:AddDropdown("DesyncMode", {
+	Values = { "CFrame Freeze", "Velocity", "Sleep" },
+	Default = 1,
+	Text = "Desync Mode",
+	Tooltip = "CFrame Freeze is the real one. Sleep needs sethiddenproperty.",
+})
 
 CheatsGroup:AddToggle("SilentVision", {
 	Text = "Silent Vision (V1)",
@@ -512,23 +537,35 @@ end
 Toggles.SilentVision:OnChanged(setupSilentVision)
 
 -- ============================
--- DESYNC LOGIC
+-- DESYNC LOGIC (real method)
+-- Heartbeat writes the frozen CFrame so the replicator samples that pose.
+-- RenderStepped puts you back so you still move on your screen.
+-- Red ghost = where everyone else sees you.
 -- ============================
 
-local function createDesyncGhost(character)
-	if desyncGhostModel then desyncGhostModel:Destroy() end
-	if not character or not character:FindFirstChild("HumanoidRootPart") then return end
+local function destroyDesyncGhost()
+	if desyncGhostModel then
+		desyncGhostModel:Destroy()
+		desyncGhostModel = nil
+	end
+end
 
+local function createDesyncGhost(character, atCF)
+	destroyDesyncGhost()
+	if not character then return end
+	character.Archivable = true
 	local clone = character:Clone()
 	clone.Name = "DesyncGhost"
 
 	for _, part in ipairs(clone:GetDescendants()) do
 		if part:IsA("BasePart") then
 			part.CanCollide = false
-			part.Transparency = 0.7
+			part.Anchored = true
+			part.Transparency = math.max(part.Transparency, 0.55)
 			part.CastShadow = false
+			part.AssemblyLinearVelocity = Vector3.zero
 		elseif part:IsA("Decal") or part:IsA("Texture") then
-			part.Transparency = 0.7
+			part.Transparency = 0.55
 		elseif part:IsA("Script") or part:IsA("LocalScript") or part:IsA("ModuleScript") then
 			part:Destroy()
 		end
@@ -538,26 +575,67 @@ local function createDesyncGhost(character)
 	if hum then hum:Destroy() end
 
 	local highlight = Instance.new("Highlight")
-	highlight.FillColor = Color3.fromRGB(100, 150, 255)
-	highlight.FillTransparency = 0.5
-	highlight.OutlineColor = Color3.fromRGB(150, 200, 255)
-	highlight.OutlineTransparency = 0
+	highlight.FillColor = Color3.fromRGB(255, 70, 70)
+	highlight.FillTransparency = 0.55
+	highlight.OutlineColor = Color3.fromRGB(255, 120, 120)
+	highlight.OutlineTransparency = 0.15
 	highlight.Parent = clone
+
+	if atCF then
+		clone:PivotTo(atCF)
+	end
 
 	clone.Parent = workspace
 	desyncGhostModel = clone
 end
 
-local function updateDesyncGhost(character)
-	if not desyncGhostModel or not character then return end
-	for _, part in ipairs(character:GetDescendants()) do
-		if part:IsA("BasePart") then
-			local ghostPart = desyncGhostModel:FindFirstChild(part.Name, true)
-			if ghostPart and ghostPart:IsA("BasePart") then
-				ghostPart.CFrame = part.CFrame
-			end
-		end
+local function setSleepState(part, sleeping)
+	if _sethiddenprop then
+		pcall(_sethiddenprop, part, "NetworkIsSleeping", sleeping)
 	end
+end
+
+local function stopDesyncLoops()
+	if desyncHeartbeatConnection then
+		desyncHeartbeatConnection:Disconnect()
+		desyncHeartbeatConnection = nil
+	end
+	if desyncRenderConnection then
+		desyncRenderConnection:Disconnect()
+		desyncRenderConnection = nil
+	end
+end
+
+local function setDesyncActive(on)
+	desyncActive = on
+	if not on then
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if hrp and desyncLocalCF then
+			hrp.CFrame = desyncLocalCF
+		end
+		if hrp then
+			setSleepState(hrp, false)
+		end
+		destroyDesyncGhost()
+		desyncFrozenCF = nil
+		desyncLocalCF = nil
+		desyncSleepCounter = 0
+		Library:Notify("Desync Off")
+		return
+	end
+
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		desyncActive = false
+		return
+	end
+
+	desyncFrozenCF = hrp.CFrame
+	desyncLocalCF = hrp.CFrame
+	createDesyncGhost(char, desyncFrozenCF)
+	Library:Notify("Desync On — red ghost is the server pose")
 end
 
 local function getDesyncKeyCode()
@@ -572,50 +650,792 @@ UserInputService.InputBegan:Connect(function(input, gpe)
 	if not Toggles.DesyncEnabled.Value then return end
 	local kc = getDesyncKeyCode()
 	if kc and input.KeyCode == kc then
-		desyncActive = not desyncActive
-		Library:Notify("Desync " .. (desyncActive and "On" or "Off"))
+		setDesyncActive(not desyncActive)
 	end
 end)
 
 local function setupDesyncLoop()
-	if desyncHeartbeatConnection then
-		desyncHeartbeatConnection:Disconnect()
-		desyncHeartbeatConnection = nil
-	end
+	stopDesyncLoops()
 	if not Toggles.DesyncEnabled.Value then
-		if desyncGhostModel then desyncGhostModel:Destroy() desyncGhostModel = nil end
-		desyncActive = false
+		setDesyncActive(false)
 		return
 	end
+
 	desyncHeartbeatConnection = RunService.Heartbeat:Connect(function()
-		if not Toggles.DesyncEnabled.Value then return end
+		if Library.Unloaded or not Toggles.DesyncEnabled.Value or not desyncActive then return end
 		local char = LocalPlayer.Character
 		local hrp = char and char:FindFirstChild("HumanoidRootPart")
-		if not hrp then return end
-		if desyncActive then
-			if not desyncGhostModel or not desyncGhostModel.Parent then
-				createDesyncGhost(char)
-			end
-			updateDesyncGhost(char)
-			local savedVelocity = hrp.AssemblyLinearVelocity
-			hrp.CFrame = hrp.CFrame * CFrame.Angles(0, math.rad(0.0001), 0)
-			hrp.AssemblyLinearVelocity = Vector3.new(math.random(2000, 4000), math.random(2000, 4000), math.random(2000, 4000))
-			RunService.RenderStepped:Wait()
-			hrp.AssemblyLinearVelocity = savedVelocity
+		if not hrp or not desyncFrozenCF then return end
+
+		desyncLocalCF = hrp.CFrame
+
+		local mode = Options.DesyncMode and Options.DesyncMode.Value or "CFrame Freeze"
+		if mode == "Sleep" and _sethiddenprop then
+			desyncSleepCounter += 1
+			setSleepState(hrp, desyncSleepCounter < 3)
+			if desyncSleepCounter >= 3 then desyncSleepCounter = 0 end
+			hrp.CFrame = desyncFrozenCF
+		elseif mode == "Velocity" then
+			hrp.CFrame = desyncFrozenCF
+			hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+			hrp.AssemblyAngularVelocity = Vector3.zero
 		else
-			if desyncGhostModel then desyncGhostModel:Destroy() desyncGhostModel = nil end
+			-- CFrame freeze: replicator samples the frozen pose this frame
+			hrp.CFrame = desyncFrozenCF
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
 		end
+	end)
+
+	desyncRenderConnection = RunService.RenderStepped:Connect(function()
+		if Library.Unloaded or not Toggles.DesyncEnabled.Value or not desyncActive then return end
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if not hrp or not desyncLocalCF then return end
+		hrp.CFrame = desyncLocalCF
 	end)
 end
 
-Toggles.DesyncEnabled:OnChanged(setupDesyncLoop)
+Toggles.DesyncEnabled:OnChanged(function(enabled)
+	if not enabled then
+		setDesyncActive(false)
+	end
+	setupDesyncLoop()
+end)
 setupDesyncLoop()
+
+-- ============================
+-- UNLOCK (inventory spoof)
+-- Game inventory only lists PlayerData.Slots[slot].Inventory[cat].Owned
+-- Stamp every Assets item as Owned, then you equip from the real inventory UI.
+-- Equip still FireServers; if you don't own it, we wear it locally.
+-- ============================
+
+local inventoryUnlockOn = false
+local spoofedEquipped = {}
+local addItemsWrapped = false
+local inventoryHooksInstalled = false
+
+local INV_DATA_KEY = {
+	Shirts = "Shirts",
+	Pants = "Pants",
+	Hats = "Hats",
+	Facewear = "Facewear",
+	Accessories = "Accessories",
+	Hairs = "Hairs",
+	Shoes = "Shoes",
+	FacePaint = "FacePaint",
+	Mascots = "Mascots",
+	VFX = "GreenVFX",
+	Banners = "Banners",
+}
+
+local function getUnlockFolder(category)
+	if not Assets then return nil end
+	return Assets:FindFirstChild(category)
+end
+
+local function listUnlockItems(category, filter)
+	local folder = getUnlockFolder(category)
+	if not folder then return { "(none)" } end
+	local names = {}
+	local needle = string.lower(filter or "")
+	for _, child in ipairs(folder:GetChildren()) do
+		if needle == "" or string.find(string.lower(child.Name), needle, 1, true) then
+			table.insert(names, child.Name)
+		end
+	end
+	table.sort(names)
+	if #names == 0 then
+		return { "(none)" }
+	end
+	return names
+end
+
+local function getSlotInventory(data)
+	data = data or _G.PlayerData
+	if type(data) ~= "table" or type(data.Slots) ~= "table" then
+		return nil
+	end
+	local slot = data.Slots[tostring(data.CurrentSlot)] or data.Slots[data.CurrentSlot]
+	return slot and slot.Inventory or nil
+end
+
+local function injectOwnedIntoData(data)
+	local inv = getSlotInventory(data)
+	if not inv then return 0 end
+	local stamped = 0
+	for folderName, dataKey in pairs(INV_DATA_KEY) do
+		local folder = getUnlockFolder(folderName)
+		local bucket = inv[dataKey] or inv[folderName]
+		if folder and type(bucket) == "table" then
+			if type(bucket.Owned) ~= "table" then
+				bucket.Owned = {}
+			end
+			for _, item in ipairs(folder:GetChildren()) do
+				if bucket.Owned[item.Name] ~= true then
+					stamped += 1
+				end
+				bucket.Owned[item.Name] = true
+			end
+			local eq = spoofedEquipped[folderName] or spoofedEquipped[dataKey]
+			if eq then
+				bucket.Equipped = eq
+			end
+		end
+	end
+	return stamped
+end
+
+local function currentInventoryCategory()
+	local ok, name = pcall(function()
+		local gui = LocalPlayer.PlayerGui:FindFirstChild("InventoryGUI")
+		local frame = gui and gui:FindFirstChild("Inventory") and gui.Inventory:FindFirstChild("Frame")
+		local header = frame and frame:FindFirstChild("Header")
+		return header and header.Text or nil
+	end)
+	if ok and type(name) == "string" and name ~= "" and INV_DATA_KEY[name] then
+		return name
+	end
+	return "Shirts"
+end
+
+local function refreshInventoryUi(category)
+	category = category or currentInventoryCategory()
+	if type(_G.AddItems) == "function" then
+		pcall(_G.AddItems, category)
+	end
+end
+
+local function openGameInventory()
+	local gui = LocalPlayer.PlayerGui:FindFirstChild("InventoryGUI")
+	if not gui then
+		Library:Notify("InventoryGUI not loaded yet")
+		return
+	end
+	if gui:IsA("LayerCollector") then
+		gui.Enabled = true
+	end
+end
+
+local function clearUnlockTagged(char, category)
+	if not char then return end
+	for _, inst in ipairs(char:GetDescendants()) do
+		if inst:GetAttribute("VampUnlock") == category then
+			inst:Destroy()
+		end
+	end
+	for _, inst in ipairs(char:GetChildren()) do
+		if inst:GetAttribute("VampUnlock") == category then
+			inst:Destroy()
+		end
+	end
+end
+
+local function applyShirtOrPants(char, category, src)
+	local className = src.ClassName
+	for _, inst in ipairs(char:GetChildren()) do
+		if inst:IsA(className) then
+			inst:Destroy()
+		end
+	end
+	local clone = src:Clone()
+	clone:SetAttribute("VampUnlock", category)
+	clone.Parent = char
+end
+
+local function applyAccessory(char, category, src)
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+	if category == "Hats" or category == "Hairs" or category == "Facewear" then
+		clearUnlockTagged(char, category)
+		-- also strip same accessory type already on the character
+		for _, acc in ipairs(char:GetChildren()) do
+			if acc:IsA("Accessory") then
+				local aType = acc.AccessoryType
+				if category == "Hats" and (aType == Enum.AccessoryType.Hat or aType == Enum.AccessoryType.Hair) then
+					-- keep hair if we are swapping hats only
+				end
+			end
+		end
+	end
+	local clone = src:Clone()
+	clone:SetAttribute("VampUnlock", category)
+	pcall(function()
+		hum:AddAccessory(clone)
+	end)
+	if not clone.Parent then
+		clone.Parent = char
+	end
+end
+
+local function applyFacePaint(char, src)
+	clearUnlockTagged(char, "FacePaint")
+	local head = char:FindFirstChild("Head")
+	if not head then return end
+	for _, d in ipairs(head:GetChildren()) do
+		if d:IsA("Decal") and (d.Name == "face" or d.Name == "Face" or d:GetAttribute("VampUnlock") == "FacePaint") then
+			d.Transparency = 1
+		end
+	end
+	local clone = src:Clone()
+	clone:SetAttribute("VampUnlock", "FacePaint")
+	clone.Parent = head
+	clone.Face = Enum.NormalId.Front
+end
+
+local function applyShoes(char, src)
+	clearUnlockTagged(char, "Shoes")
+	local clone = src:Clone()
+	clone:SetAttribute("VampUnlock", "Shoes")
+	clone.CanCollide = false
+	clone.Massless = true
+	clone.Parent = char
+
+	local motor = clone:FindFirstChildOfClass("Motor6D")
+	local left = char:FindFirstChild("LeftFoot")
+	local right = char:FindFirstChild("RightFoot")
+	local lower = char:FindFirstChild("LowerTorso")
+	local attach = left or right or lower
+	if motor and attach then
+		motor.Part0 = attach
+		motor.Part1 = clone
+	elseif attach then
+		local weld = Instance.new("Weld")
+		weld.Part0 = attach
+		weld.Part1 = clone
+		weld.C0 = CFrame.new()
+		weld.Parent = clone
+	end
+end
+
+local function wearUnlockItem(category, itemName, silent)
+	local char = LocalPlayer.Character
+	if not char then
+		if not silent then Library:Notify("No character") end
+		return false
+	end
+	local folder = getUnlockFolder(category)
+	if not folder then
+		if not silent then Library:Notify("Assets." .. tostring(category) .. " missing") end
+		return false
+	end
+	local src = folder:FindFirstChild(itemName)
+	if not src then
+		if not silent then Library:Notify("Item not found") end
+		return false
+	end
+
+	local ok = pcall(function()
+		if src:IsA("Shirt") or src:IsA("Pants") then
+			applyShirtOrPants(char, category, src)
+		elseif src:IsA("Accessory") then
+			applyAccessory(char, category, src)
+		elseif src:IsA("Decal") then
+			applyFacePaint(char, src)
+		elseif src:IsA("BasePart") then
+			applyShoes(char, src)
+		else
+			local clone = src:Clone()
+			clone:SetAttribute("VampUnlock", category)
+			clone.Parent = char
+		end
+	end)
+
+	if ok then
+		wornUnlocks[category] = itemName
+		if not silent then
+			Library:Notify("Wearing " .. itemName .. " (client)")
+		end
+		return true
+	end
+	if not silent then Library:Notify("Failed to wear " .. itemName) end
+	return false
+end
+
+local function reapplyWornUnlocks()
+	for category, itemName in pairs(wornUnlocks) do
+		wearUnlockItem(category, itemName, true)
+	end
+end
+
+local function handleInventoryEquipPayload(payload)
+	if typeof(payload) ~= "table" or payload.Type ~= "Equip" then
+		return
+	end
+	local category = payload.Category
+	local asset = payload.Asset
+	if type(category) ~= "string" or type(asset) ~= "string" then
+		return
+	end
+	local wearCat = category == "GreenVFX" and "VFX" or category
+	spoofedEquipped[wearCat] = asset
+	spoofedEquipped[category] = asset
+	local inv = getSlotInventory()
+	local dataKey = INV_DATA_KEY[wearCat] or category
+	if inv and type(inv[dataKey]) == "table" then
+		inv[dataKey].Equipped = asset
+	end
+	wearUnlockItem(wearCat, asset, true)
+end
+
+local function wrapAddItems()
+	if addItemsWrapped then return end
+	if type(_G.AddItems) ~= "function" then return end
+	local original = _G.AddItems
+	_G.AddItems = function(category)
+		if inventoryUnlockOn then
+			injectOwnedIntoData(_G.PlayerData)
+		end
+		return original(category)
+	end
+	addItemsWrapped = true
+end
+
+local function installInventoryHooks()
+	if inventoryHooksInstalled then return end
+	inventoryHooksInstalled = true
+
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local inventoryRemote = remotes and remotes:FindFirstChild("Server") and remotes.Server:FindFirstChild("Inventory")
+	local getData = ReplicatedStorage:FindFirstChild("GetData")
+
+	local function shouldIntercept(self)
+		return inventoryUnlockOn and typeof(self) == "Instance"
+	end
+
+	pcall(function()
+		if typeof(hookmetamethod) ~= "function" or typeof(getnamecallmethod) ~= "function" then
+			return
+		end
+		local old
+		local handler = function(self, ...)
+			local method = getnamecallmethod()
+			if shouldIntercept(self) then
+				if inventoryRemote and self == inventoryRemote and method == "FireServer" then
+					handleInventoryEquipPayload((...))
+				elseif getData and self == getData and method == "InvokeServer" then
+					local result = old(self, ...)
+					if inventoryUnlockOn and typeof(result) == "table" then
+						injectOwnedIntoData(result)
+					end
+					return result
+				end
+			end
+			return old(self, ...)
+		end
+		if typeof(newcclosure) == "function" then
+			handler = newcclosure(handler)
+		end
+		old = hookmetamethod(game, "__namecall", handler)
+	end)
+end
+
+local function setInventoryUnlock(on)
+	inventoryUnlockOn = on
+	wrapAddItems()
+	installInventoryHooks()
+	if on then
+		if type(_G.PlayerData) ~= "table" then
+			pcall(function()
+				_G.PlayerData = ReplicatedStorage:WaitForChild("GetData"):InvokeServer()
+			end)
+		end
+		local stamped = injectOwnedIntoData(_G.PlayerData)
+		refreshInventoryUi()
+		Library:Notify("Inventory unlocked — open Inventory and equip. Stamped " .. tostring(stamped) .. " items")
+	else
+		Library:Notify("Inventory unlock off. Reopen inventory to see real owned items.")
+	end
+end
+
+local function refreshUnlockDropdown()
+	if not Options.UnlockItem then return end
+	local cat = Options.UnlockCategory and Options.UnlockCategory.Value or "Shirts"
+	local filter = Options.UnlockSearch and Options.UnlockSearch.Value or ""
+	local values = listUnlockItems(cat, filter)
+	pcall(function()
+		Options.UnlockItem:SetValues(values)
+	end)
+end
+
+local UnlockGroup = Tabs.Unlock:AddLeftGroupbox("Inventory Unlock")
+UnlockGroup:AddLabel("Dumps every cosmetic into your real inventory as Owned.")
+UnlockGroup:AddLabel("Then equip them from the game inventory like normal.")
+UnlockGroup:AddToggle("InventoryUnlock", {
+	Text = "Unlock All In Inventory",
+	Default = false,
+	Tooltip = "Spoofs Owned on _G.PlayerData so AddItems lists everything",
+})
+UnlockGroup:AddToggle("UnlockPersist", {
+	Text = "Reapply worn items on respawn",
+	Default = true,
+})
+UnlockGroup:AddButton({
+	Text = "Open Game Inventory",
+	Func = function()
+		if not inventoryUnlockOn then
+			setInventoryUnlock(true)
+			if Toggles.InventoryUnlock then
+				pcall(function() Toggles.InventoryUnlock:SetValue(true) end)
+			end
+		else
+			injectOwnedIntoData(_G.PlayerData)
+		end
+		openGameInventory()
+		task.defer(function()
+			refreshInventoryUi("Shirts")
+		end)
+	end,
+})
+UnlockGroup:AddButton({
+	Text = "Refresh Inventory List",
+	Func = function()
+		injectOwnedIntoData(_G.PlayerData)
+		refreshInventoryUi()
+		Library:Notify("Refreshed " .. currentInventoryCategory())
+	end,
+})
+
+Toggles.InventoryUnlock:OnChanged(setInventoryUnlock)
+
+local ManualGroup = Tabs.Unlock:AddRightGroupbox("Manual Wear")
+ManualGroup:AddLabel("Backup if you don't want to open inventory.")
+ManualGroup:AddDropdown("UnlockCategory", {
+	Values = UNLOCK_CATEGORIES,
+	Default = 1,
+	Text = "Category",
+})
+ManualGroup:AddInput("UnlockSearch", {
+	Default = "",
+	Text = "Search",
+	Placeholder = "filter name...",
+})
+ManualGroup:AddDropdown("UnlockItem", {
+	Values = listUnlockItems("Shirts", ""),
+	Default = 1,
+	Text = "Item",
+	Searchable = true,
+})
+ManualGroup:AddButton({
+	Text = "Wear Selected",
+	Func = function()
+		wearUnlockItem(Options.UnlockCategory.Value, Options.UnlockItem.Value, false)
+	end,
+})
+ManualGroup:AddButton({
+	Text = "Clear Worn Unlocks",
+	Func = function()
+		local char = LocalPlayer.Character
+		if char then
+			for _, cat in ipairs(UNLOCK_CATEGORIES) do
+				clearUnlockTagged(char, cat)
+			end
+		end
+		table.clear(wornUnlocks)
+		table.clear(spoofedEquipped)
+		Library:Notify("Cleared client wears")
+	end,
+})
+
+if Options.UnlockCategory then
+	Options.UnlockCategory:OnChanged(refreshUnlockDropdown)
+end
+if Options.UnlockSearch then
+	Options.UnlockSearch:OnChanged(refreshUnlockDropdown)
+end
+
+task.spawn(function()
+	for _ = 1, 40 do
+		if type(_G.AddItems) == "function" then
+			wrapAddItems()
+			break
+		end
+		task.wait(0.25)
+	end
+end)
 
 -- ============================
 -- MISC TAB
 -- ============================
 
-local MiscGroup = Tabs.Misc:AddLeftGroupbox("Misc Actions")
+local function snapshotLighting()
+	if lightingSnapshot then return end
+	local sky = Lighting:FindFirstChildOfClass("Sky")
+	lightingSnapshot = {
+		ClockTime = Lighting.ClockTime,
+		Brightness = Lighting.Brightness,
+		Ambient = Lighting.Ambient,
+		OutdoorAmbient = Lighting.OutdoorAmbient,
+		FogEnd = Lighting.FogEnd,
+		FogStart = Lighting.FogStart,
+		FogColor = Lighting.FogColor,
+		GlobalShadows = Lighting.GlobalShadows,
+		ExposureCompensation = Lighting.ExposureCompensation,
+		Effects = {},
+		Sky = nil,
+	}
+	for _, child in ipairs(Lighting:GetChildren()) do
+		if child:IsA("PostEffect") then
+			lightingSnapshot.Effects[child] = child.Enabled
+		elseif child:IsA("Atmosphere") then
+			lightingSnapshot.Effects[child] = { Density = child.Density, Haze = child.Haze }
+		end
+	end
+	if sky then
+		lightingSnapshot.Sky = {
+			SkyboxBk = sky.SkyboxBk,
+			SkyboxDn = sky.SkyboxDn,
+			SkyboxFt = sky.SkyboxFt,
+			SkyboxLf = sky.SkyboxLf,
+			SkyboxRt = sky.SkyboxRt,
+			SkyboxUp = sky.SkyboxUp,
+		}
+	end
+end
+
+local function restoreLightingBase()
+	if not lightingSnapshot then return end
+	Lighting.ClockTime = lightingSnapshot.ClockTime
+	Lighting.Brightness = lightingSnapshot.Brightness
+	Lighting.Ambient = lightingSnapshot.Ambient
+	Lighting.OutdoorAmbient = lightingSnapshot.OutdoorAmbient
+	Lighting.FogEnd = lightingSnapshot.FogEnd
+	Lighting.FogStart = lightingSnapshot.FogStart
+	Lighting.FogColor = lightingSnapshot.FogColor
+	Lighting.GlobalShadows = lightingSnapshot.GlobalShadows
+	Lighting.ExposureCompensation = lightingSnapshot.ExposureCompensation
+	for inst, state in pairs(lightingSnapshot.Effects) do
+		if inst.Parent then
+			if inst:IsA("PostEffect") then
+				inst.Enabled = state
+			elseif inst:IsA("Atmosphere") and type(state) == "table" then
+				inst.Density = state.Density
+				inst.Haze = state.Haze
+			end
+		end
+	end
+	local sky = Lighting:FindFirstChildOfClass("Sky")
+	if sky and lightingSnapshot.Sky then
+		for k, v in pairs(lightingSnapshot.Sky) do
+			sky[k] = v
+		end
+	end
+end
+
+local SKY_PRESETS = {
+	Default = nil,
+	Night = {
+		ClockTime = 0,
+		Brightness = 0.35,
+		Ambient = Color3.fromRGB(18, 20, 36),
+		OutdoorAmbient = Color3.fromRGB(10, 12, 22),
+		ExposureCompensation = -0.4,
+	},
+	Sunset = {
+		ClockTime = 17.6,
+		Brightness = 1.4,
+		Ambient = Color3.fromRGB(70, 42, 28),
+		OutdoorAmbient = Color3.fromRGB(90, 50, 30),
+		ExposureCompensation = 0.15,
+	},
+	Noon = {
+		ClockTime = 12,
+		Brightness = 3,
+		Ambient = Color3.fromRGB(140, 140, 140),
+		OutdoorAmbient = Color3.fromRGB(128, 128, 128),
+		ExposureCompensation = 0,
+	},
+	Void = {
+		ClockTime = 0,
+		Brightness = 0,
+		Ambient = Color3.fromRGB(0, 0, 0),
+		OutdoorAmbient = Color3.fromRGB(0, 0, 0),
+		ExposureCompensation = -1,
+		FogEnd = 200,
+		FogColor = Color3.fromRGB(0, 0, 0),
+	},
+}
+
+local function applySkyPreset(name)
+	snapshotLighting()
+	if name == "Default" then
+		restoreLightingBase()
+		-- re-apply other misc toggles after restore
+		if Toggles.NightTime and Toggles.NightTime.Value then
+			applySkyPreset("Night")
+		end
+		return
+	end
+	local preset = SKY_PRESETS[name]
+	if not preset then return end
+	for key, value in pairs(preset) do
+		pcall(function()
+			Lighting[key] = value
+		end)
+	end
+end
+
+local function setPostFxEnabled(enabled)
+	for _, child in ipairs(Lighting:GetChildren()) do
+		if child:IsA("PostEffect") then
+			child.Enabled = enabled
+		elseif child:IsA("Atmosphere") and not enabled then
+			child.Density = 0
+			child.Haze = 0
+		end
+	end
+end
+
+local function setFpsBoost(on)
+	snapshotLighting()
+	pcall(function()
+		UserSettings.GameSettings.SavedQualityLevel = on and Enum.SavedQualitySetting.QualityLevel1 or Enum.SavedQualitySetting.Automatic
+	end)
+	pcall(function()
+		settings().Rendering.QualityLevel = on and Enum.QualityLevel.Level01 or Enum.QualityLevel.Automatic
+	end)
+
+	if fpsBoostConn then
+		fpsBoostConn:Disconnect()
+		fpsBoostConn = nil
+	end
+
+	if on then
+		Lighting.GlobalShadows = false
+		Lighting.FogEnd = 9e9
+		setPostFxEnabled(false)
+		local function muteFx(d)
+			if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Sparkles") then
+				d.Enabled = false
+			end
+		end
+		for _, d in ipairs(workspace:GetDescendants()) do
+			muteFx(d)
+		end
+		fpsBoostConn = workspace.DescendantAdded:Connect(muteFx)
+	else
+		if lightingSnapshot then
+			Lighting.GlobalShadows = lightingSnapshot.GlobalShadows
+			Lighting.FogEnd = lightingSnapshot.FogEnd
+		end
+		if not (Toggles.NoPostFx and Toggles.NoPostFx.Value) then
+			setPostFxEnabled(true)
+		end
+	end
+end
+
+local function setFullbright(on)
+	snapshotLighting()
+	if on then
+		Lighting.Brightness = 4
+		Lighting.Ambient = Color3.fromRGB(180, 180, 180)
+		Lighting.OutdoorAmbient = Color3.fromRGB(180, 180, 180)
+		Lighting.ClockTime = 14
+		Lighting.FogEnd = 9e9
+	else
+		restoreLightingBase()
+		if Toggles.NightTime and Toggles.NightTime.Value then
+			applySkyPreset("Night")
+		elseif Options.SkyPreset and Options.SkyPreset.Value ~= "Default" then
+			applySkyPreset(Options.SkyPreset.Value)
+		end
+	end
+end
+
+local MiscVisual = Tabs.Misc:AddLeftGroupbox("Visual / FPS")
+
+MiscVisual:AddDropdown("SkyPreset", {
+	Values = { "Default", "Night", "Sunset", "Noon", "Void" },
+	Default = 1,
+	Text = "Sky / Time",
+	Tooltip = "Client lighting only",
+})
+
+MiscVisual:AddToggle("NightTime", {
+	Text = "Night Time",
+	Default = false,
+	Tooltip = "ClockTime 0 + dark ambient",
+})
+
+MiscVisual:AddToggle("Fullbright", {
+	Text = "Fullbright",
+	Default = false,
+})
+
+MiscVisual:AddToggle("FpsBoost", {
+	Text = "FPS Boost",
+	Default = false,
+	Tooltip = "Low quality, no shadows, no particles, no post FX",
+})
+
+MiscVisual:AddToggle("NoPostFx", {
+	Text = "Disable Bloom / DOF / SunRays",
+	Default = false,
+})
+
+MiscVisual:AddToggle("NoShadows", {
+	Text = "No Shadows",
+	Default = false,
+})
+
+MiscVisual:AddSlider("Fov", {
+	Text = "FOV",
+	Default = 70,
+	Min = 40,
+	Max = 120,
+	Rounding = 0,
+})
+
+if Options.SkyPreset then
+	Options.SkyPreset:OnChanged(function(value)
+		snapshotLighting()
+		if Toggles.NightTime then
+			Toggles.NightTime:SetValue(value == "Night")
+		end
+		applySkyPreset(value)
+	end)
+end
+
+Toggles.NightTime:OnChanged(function(on)
+	snapshotLighting()
+	if on then
+		if Options.SkyPreset then
+			pcall(function() Options.SkyPreset:SetValue("Night") end)
+		end
+		applySkyPreset("Night")
+	else
+		if not (Toggles.Fullbright and Toggles.Fullbright.Value) then
+			applySkyPreset(Options.SkyPreset and Options.SkyPreset.Value or "Default")
+		end
+	end
+end)
+
+Toggles.Fullbright:OnChanged(setFullbright)
+Toggles.FpsBoost:OnChanged(setFpsBoost)
+Toggles.NoPostFx:OnChanged(function(on)
+	snapshotLighting()
+	setPostFxEnabled(not on)
+end)
+Toggles.NoShadows:OnChanged(function(on)
+	snapshotLighting()
+	Lighting.GlobalShadows = not on
+end)
+
+Options.Fov:OnChanged(function(value)
+	local cam = workspace.CurrentCamera
+	if cam then cam.FieldOfView = value end
+end)
+
+RunService.RenderStepped:Connect(function()
+	if Library.Unloaded then return end
+	if Options.Fov then
+		local cam = workspace.CurrentCamera
+		if cam then cam.FieldOfView = Options.Fov.Value end
+	end
+end)
+
+local MiscGroup = Tabs.Misc:AddRightGroupbox("Misc Actions")
 
 MiscGroup:AddButton({
 	Text = "Reset Character",
@@ -816,7 +1636,17 @@ LocalPlayer.CharacterAdded:Connect(function(char)
 		end)
 	end
 
-	if desyncGhostModel then desyncGhostModel:Destroy() desyncGhostModel = nil end
+	if desyncActive then
+		setDesyncActive(false)
+	end
+	destroyDesyncGhost()
+
+	if Toggles.UnlockPersist and Toggles.UnlockPersist.Value then
+		task.delay(0.8, function()
+			if Library.Unloaded then return end
+			reapplyWornUnlocks()
+		end)
+	end
 end)
 
 -- ============================
@@ -832,8 +1662,13 @@ Library:OnUnload(function()
 	if activeDribbleTween then activeDribbleTween:Cancel() end
 	if noclipConn then noclipConn:Disconnect() end
 	if ovrSpoofLoopConn then ovrSpoofLoopConn:Disconnect() end
-	if desyncHeartbeatConnection then desyncHeartbeatConnection:Disconnect() end
-	if desyncGhostModel then desyncGhostModel:Destroy() end
+	stopDesyncLoops()
+	destroyDesyncGhost()
+	if fpsBoostConn then fpsBoostConn:Disconnect() end
+	if lightingSnapshot then restoreLightingBase() end
+	pcall(function()
+		settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic
+	end)
 end)
 
 -- ============================
@@ -855,5 +1690,6 @@ ThemeManager:ApplyToTab(Tabs["UI Settings"])
 SaveManager:LoadAutoloadConfig()
 
 task.defer(updateOvrSpoofLoop)
+task.defer(refreshUnlockDropdown)
 
-print("evilware loaded | 6vi1 / vamp")
+print("evilware loaded | 6vi1 / vamp | v2.1")
