@@ -31,7 +31,16 @@ local walkspeedPropertyConnections = {}
 local silentVisionConnection = nil
 local silentVisionInputConnections = {}
 local silentVisionHolding = false
-local silentVisionBarPositionResetDone = false
+local silentVisionCleared = false -- idle overlap consumed; waiting for real green
+local silentVisionReleased = false
+local silentVisionStarted = false
+local silentVisionShotAt = 0
+local silentVisionIdleSize = nil
+local silentVisionIdlePos = nil
+local silentVisionDebugAt = 0
+local SILENT_VISION_MIN_DELAY = 0.12 -- skip stored idle Bar/green overlap
+local meterColorConn = nil
+local roleLogoConn = nil
 local activeDribbleTween = nil
 local noclipConn = nil
 local ovrSpoofLoopConn = nil
@@ -50,7 +59,7 @@ local wornUnlocks = {}
 local lightingSnapshot = nil
 
 local Assets = ReplicatedStorage:FindFirstChild("Assets")
-local UNLOCK_CATEGORIES = { "Shirts", "Pants", "Hats", "Facewear", "Accessories", "Hairs", "Shoes", "FacePaint" }
+local UNLOCK_CATEGORIES = { "Shirts", "Pants", "Hats", "Facewear", "Accessories", "Hairs", "Shoes", "FacePaint", "VFX", "Banners" }
 
 local _sethiddenprop = (typeof(sethiddenproperty) == "function" and sethiddenproperty) or nil
 local _setfflag = (typeof(setfflag) == "function" and setfflag) or nil
@@ -354,9 +363,25 @@ CheatsGroup:AddDropdown("DesyncMode", {
 })
 
 CheatsGroup:AddToggle("SilentVision", {
-	Text = "Silent Vision (V1)",
+	Text = "Silent Vision (V2)",
 	Default = false,
-	Tooltip = "L3=fire shot (controller). Block when bar in green: E (kb) or ButtonX/A (controller)",
+	Tooltip = "Hold E / X / A. Releases when Bar re-touches green after idle overlap.",
+})
+
+CheatsGroup:AddToggle("MeterRecolor", {
+	Text = "Meter Recolor",
+	Default = true,
+	Tooltip = "Override fill (Bar) and green (NewMeter) colors",
+})
+
+CheatsGroup:AddLabel("Fill Color"):AddColorPicker("MeterFillColor", {
+	Default = Color3.fromRGB(255, 255, 255),
+	Title = "Fill / Bar",
+})
+
+CheatsGroup:AddLabel("Green Color"):AddColorPicker("MeterGreenColor", {
+	Default = Color3.fromRGB(18, 255, 6),
+	Title = "Green window",
 })
 
 CheatsGroup:AddInput("UsernameSpoof", {
@@ -364,6 +389,13 @@ CheatsGroup:AddInput("UsernameSpoof", {
 	Text = "Username Spoofer",
 	Placeholder = "plugged",
 	Tooltip = "Type a name to display (default: plugged)",
+})
+
+CheatsGroup:AddDropdown("FakeLogo", {
+	Values = { "None", "Developer", "Content Creator", "Staff", "Tester" },
+	Default = 1,
+	Text = "Fake Head Logo",
+	Tooltip = "Shows on your Nametag / above your head (client)",
 })
 
 -- ============================
@@ -412,6 +444,220 @@ CheatsGroup:AddButton({
 })
 
 -- ============================
+-- FAKE HEAD LOGOS (Nametag)
+-- Character.Nametag BillboardGui holds Dev / Content Creator icons.
+-- ============================
+
+local ROLE_LOGO_INFO = {
+	["Developer"] = {
+		text = "DEV",
+		color = Color3.fromRGB(255, 70, 70),
+		image = "rbxassetid://134784797042627",
+		keys = { "dev", "developer", "owner" },
+	},
+	["Content Creator"] = {
+		text = "CC",
+		color = Color3.fromRGB(170, 90, 255),
+		image = "rbxassetid://89035834399870",
+		keys = { "content", "creator", "cc", "influencer", "youtube", "streamer" },
+	},
+	["Staff"] = {
+		text = "STAFF",
+		color = Color3.fromRGB(80, 180, 255),
+		image = "rbxassetid://103423332608876",
+		keys = { "staff", "admin", "mod" },
+	},
+	["Tester"] = {
+		text = "TESTER",
+		color = Color3.fromRGB(255, 200, 60),
+		image = "rbxassetid://91272622867979",
+		keys = { "tester", "qa" },
+	},
+}
+
+local function clearVampRoleLogo(char)
+	char = char or LocalPlayer.Character
+	if not char then return end
+	local existing = char:FindFirstChild("VampRoleLogo")
+	if existing then existing:Destroy() end
+	local head = char:FindFirstChild("Head")
+	if head then
+		local onHead = head:FindFirstChild("VampRoleLogo")
+		if onHead then onHead:Destroy() end
+	end
+end
+
+local function findNametag(char)
+	char = char or LocalPlayer.Character
+	if not char then return nil end
+	return char:FindFirstChild("Nametag") or char:FindFirstChild("NameTag") or char:FindFirstChild("Nametag", true)
+end
+
+local function tryEnableNametagLogo(nametag, roleName)
+	local info = ROLE_LOGO_INFO[roleName]
+	if not nametag or not info then return false end
+	local matched = false
+	for _, d in ipairs(nametag:GetDescendants()) do
+		if d:IsA("ImageLabel") or d:IsA("ImageButton") then
+			local n = string.lower(d.Name)
+			local hit = false
+			for _, key in ipairs(info.keys) do
+				if string.find(n, key, 1, true) then
+					hit = true
+					break
+				end
+			end
+			if hit then
+				matched = true
+				d.Visible = true
+				if info.image and info.image ~= "" then
+					d.Image = info.image
+				end
+				d.ImageTransparency = 0
+			else
+				-- Hide other role logos so only the selected one shows.
+				for _, other in pairs(ROLE_LOGO_INFO) do
+					for _, key in ipairs(other.keys) do
+						if string.find(n, key, 1, true) then
+							d.Visible = false
+						end
+					end
+				end
+			end
+		end
+	end
+	return matched
+end
+
+local function createFallbackRoleLogo(char, roleName)
+	local info = ROLE_LOGO_INFO[roleName]
+	if not info then return end
+	local head = char:FindFirstChild("Head")
+	if not head then return end
+
+	local billboard = char:FindFirstChild("VampRoleLogo")
+	if billboard and billboard:GetAttribute("Role") == roleName then
+		return
+	end
+	clearVampRoleLogo(char)
+
+	billboard = Instance.new("BillboardGui")
+	billboard.Name = "VampRoleLogo"
+	billboard:SetAttribute("Role", roleName)
+	billboard.Adornee = head
+	billboard.Size = UDim2.fromOffset(90, 28)
+	billboard.StudsOffset = Vector3.new(0, 2.6, 0)
+	billboard.AlwaysOnTop = true
+	billboard.MaxDistance = 120
+	billboard.Parent = char
+
+	local bg = Instance.new("Frame")
+	bg.Name = "Bg"
+	bg.Size = UDim2.fromScale(1, 1)
+	bg.BackgroundColor3 = info.color
+	bg.BackgroundTransparency = 0.15
+	bg.BorderSizePixel = 0
+	bg.Parent = billboard
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 6)
+	corner.Parent = bg
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 1.5
+	stroke.Color = Color3.new(1, 1, 1)
+	stroke.Transparency = 0.25
+	stroke.Parent = bg
+
+	local icon = Instance.new("ImageLabel")
+	icon.Name = "Icon"
+	icon.BackgroundTransparency = 1
+	icon.Size = UDim2.fromScale(0.28, 0.85)
+	icon.Position = UDim2.fromScale(0.06, 0.5)
+	icon.AnchorPoint = Vector2.new(0, 0.5)
+	icon.Image = info.image
+	icon.ScaleType = Enum.ScaleType.Fit
+	icon.Parent = bg
+
+	local label = Instance.new("TextLabel")
+	label.Name = "Label"
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.fromScale(0.62, 1)
+	label.Position = UDim2.fromScale(0.36, 0)
+	label.Font = Enum.Font.GothamBold
+	label.TextScaled = true
+	label.TextColor3 = Color3.new(1, 1, 1)
+	label.Text = info.text
+	label.Parent = bg
+end
+
+local function applyFakeLogo(roleName)
+	roleName = roleName or (Options.FakeLogo and Options.FakeLogo.Value) or "None"
+	local char = LocalPlayer.Character
+	if not char then return end
+
+	if roleName == "None" or roleName == "" then
+		clearVampRoleLogo(char)
+		local nametag = findNametag(char)
+		if nametag then
+			for _, d in ipairs(nametag:GetDescendants()) do
+				if d:IsA("ImageLabel") or d:IsA("ImageButton") then
+					local n = string.lower(d.Name)
+					for _, info in pairs(ROLE_LOGO_INFO) do
+						for _, key in ipairs(info.keys) do
+							if string.find(n, key, 1, true) then
+								d.Visible = false
+							end
+						end
+					end
+				end
+			end
+		end
+		return
+	end
+
+	local nametag = findNametag(char)
+	local usedNametag = nametag and tryEnableNametagLogo(nametag, roleName)
+	if not usedNametag then
+		createFallbackRoleLogo(char, roleName)
+	else
+		clearVampRoleLogo(char)
+	end
+end
+
+local function setupFakeLogoLoop()
+	if roleLogoConn then
+		roleLogoConn:Disconnect()
+		roleLogoConn = nil
+	end
+	local last = 0
+	roleLogoConn = RunService.Heartbeat:Connect(function()
+		if Library.Unloaded then return end
+		local now = tick()
+		if now - last < 0.4 then return end
+		last = now
+		local role = Options.FakeLogo and Options.FakeLogo.Value
+		if role and role ~= "None" then
+			applyFakeLogo(role)
+		end
+	end)
+end
+
+if Options.FakeLogo then
+	Options.FakeLogo:OnChanged(function(role)
+		applyFakeLogo(role)
+		if role ~= "None" then
+			setupFakeLogoLoop()
+			Library:Notify("Logo: " .. tostring(role))
+		else
+			if roleLogoConn then roleLogoConn:Disconnect() roleLogoConn = nil end
+			clearVampRoleLogo(LocalPlayer.Character)
+			Library:Notify("Logo cleared")
+		end
+	end)
+end
+
+-- ============================
 -- SILENT VISION LOGIC
 -- ============================
 
@@ -428,18 +674,46 @@ local function isControllerInput(input)
 		or input.UserInputType == Enum.UserInputType.Gamepad4
 end
 
-local function fireAction(shoot)
+local function getActionRemote()
 	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-	if not remotes then return end
-	local server = remotes:FindFirstChild("Server")
-	if not server then return end
-	local action = server:FindFirstChild("Action")
+	local server = remotes and remotes:FindFirstChild("Server")
+	return server and server:FindFirstChild("Action")
+end
+
+local function fireAction(shoot)
+	local action = getActionRemote()
 	if not action then return end
 	if shoot then
-		action:FireServer({ Shoot = true, Type = "Shoot", HoldingQ = false, HoldingL1 = false })
+		action:FireServer({
+			Shoot = true,
+			Type = "Shoot",
+			HoldingQ = false,
+			HoldingL1 = false,
+		})
 	else
-		action:FireServer({ Shoot = false, Type = "Shoot" })
+		action:FireServer({
+			Shoot = false,
+			Type = "Shoot",
+		})
 	end
+end
+
+local function releaseShot()
+	local action = getActionRemote()
+	if not action then return end
+	action:FireServer({
+		Shoot = false,
+		Type = "Shoot",
+	})
+end
+
+local function resetSilentVisionShot()
+	silentVisionCleared = false
+	silentVisionReleased = false
+	silentVisionShotAt = 0
+	silentVisionIdleSize = nil
+	silentVisionIdlePos = nil
+	silentVisionDebugAt = 0
 end
 
 local function setupL3Fire()
@@ -459,11 +733,202 @@ local function setupSilentVisionInputTracking()
 
 	table.insert(silentVisionInputConnections, UserInputService.InputBegan:Connect(function(input, gpe)
 		if not Toggles.SilentVision.Value then return end
-		if isShootInput(input) then silentVisionHolding = true end
+		if not isShootInput(input) then return end
+		silentVisionHolding = true
+		resetSilentVisionShot()
+		silentVisionStarted = false
+		local action = LocalPlayer.Character and tostring(LocalPlayer.Character:GetAttribute("Action") or ""):lower() or ""
+		if action:find("shoot", 1, true) == nil then
+			silentVisionStarted = true
+			fireAction(true)
+		end
 	end))
 	table.insert(silentVisionInputConnections, UserInputService.InputEnded:Connect(function(input)
 		if isShootInput(input) then silentVisionHolding = false end
 	end))
+end
+
+local function paintMeterGui(obj, color)
+	if not obj or typeof(color) ~= "Color3" then return end
+	pcall(function()
+		if obj:IsA("GuiObject") then
+			obj.BackgroundColor3 = color
+		end
+		if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+			obj.ImageColor3 = color
+		end
+		local grad = obj:FindFirstChildWhichIsA("UIGradient")
+		if grad then
+			grad.Color = ColorSequence.new(color)
+		end
+	end)
+end
+
+local function getShotMeterParts(char)
+	char = char or LocalPlayer.Character
+	if not char then return nil, nil, nil, nil end
+	local ui = char:FindFirstChild("ShotMeterUI")
+	if not ui then
+		ui = char:FindFirstChild("ShotMeterUI", true)
+	end
+	if not ui then return nil, nil, nil, nil end
+
+	local holder = ui:FindFirstChild("NewMeter")
+	local bar = holder and holder:FindFirstChild("Bar")
+	local greenNew = holder and holder:FindFirstChild("NewMeter")
+
+	-- Also check ShotMeterUI.NewGreen.GreenWindow
+	local newGreen = ui:FindFirstChild("NewGreen")
+	local greenWindow = newGreen and newGreen:FindFirstChild("GreenWindow")
+	if not greenWindow then
+		greenWindow = ui:FindFirstChild("GreenWindow", true)
+	end
+
+	return ui, bar, greenNew, greenWindow
+end
+
+local function applyMeterColors()
+	if not (Toggles.MeterRecolor and Toggles.MeterRecolor.Value) then return end
+	local _, bar, greenNew, greenWindow = getShotMeterParts(LocalPlayer.Character)
+	local fill = Options.MeterFillColor and Options.MeterFillColor.Value
+	local gcol = Options.MeterGreenColor and Options.MeterGreenColor.Value
+	if bar and fill then paintMeterGui(bar, fill) end
+	if greenNew and gcol then paintMeterGui(greenNew, gcol) end
+	if greenWindow and gcol then paintMeterGui(greenWindow, gcol) end
+end
+
+-- Parent-space range on one axis. Billboard AbsolutePosition is not used.
+local function guiAxisRange(obj, axis)
+	if not obj or not obj:IsA("GuiObject") then
+		return nil, nil, nil
+	end
+	local parent = obj.Parent
+	local parentPx = 1
+	if parent and parent:IsA("GuiObject") then
+		local abs = axis == "Y" and parent.AbsoluteSize.Y or parent.AbsoluteSize.X
+		local off = axis == "Y" and parent.Size.Y.Offset or parent.Size.X.Offset
+		if abs > 1 then
+			parentPx = abs
+		elseif off > 1 then
+			parentPx = off
+		end
+	end
+	parentPx = math.max(parentPx, 1)
+	local size = axis == "Y" and obj.Size.Y or obj.Size.X
+	local pos = axis == "Y" and obj.Position.Y or obj.Position.X
+	local anchor = axis == "Y" and obj.AnchorPoint.Y or obj.AnchorPoint.X
+	local dim = size.Scale + (size.Offset / parentPx)
+	local origin = pos.Scale + (pos.Offset / parentPx)
+	local a0 = origin - anchor * dim
+	return a0, a0 + dim, dim
+end
+
+-- Map a GuiObject's rect into an ancestor's 0-1 space. Bar lives under NewMeter
+-- and GreenWindow under NewGreen, so local Size/Position cannot be compared raw.
+local function rectInAncestor(obj, ancestor)
+	if not obj or not obj:IsA("GuiObject") then
+		return nil
+	end
+	local x0, x1, w = guiAxisRange(obj, "X")
+	local y0, y1, h = guiAxisRange(obj, "Y")
+	if not x0 or not y0 then
+		return nil
+	end
+	w, h = x1 - x0, y1 - y0
+	local node = obj.Parent
+	while node and node ~= ancestor do
+		if node:IsA("GuiObject") then
+			local nx0, nx1, nw = guiAxisRange(node, "X")
+			local ny0, ny1, nh = guiAxisRange(node, "Y")
+			if not nx0 or not ny0 then
+				break
+			end
+			nw, nh = nx1 - nx0, ny1 - ny0
+			x0 = nx0 + x0 * nw
+			y0 = ny0 + y0 * nh
+			w = w * nw
+			h = h * nh
+		end
+		node = node.Parent
+	end
+	return x0, y0, x0 + w, y0 + h, w, h
+end
+
+local function framesTouchUDim(a, b, ancestor)
+	if not a or not b then
+		return false
+	end
+	if not a:IsA("GuiObject") or not b:IsA("GuiObject") then
+		return false
+	end
+	local ok, hit = pcall(function()
+		local ax0, ay0, ax1, ay1, aw, ah
+		local bx0, by0, bx1, by1, bw, bh
+		if ancestor then
+			ax0, ay0, ax1, ay1, aw, ah = rectInAncestor(a, ancestor)
+			bx0, by0, bx1, by1, bw, bh = rectInAncestor(b, ancestor)
+		else
+			ax0, ax1, aw = guiAxisRange(a, "X")
+			ay0, ay1, ah = guiAxisRange(a, "Y")
+			bx0, bx1, bw = guiAxisRange(b, "X")
+			by0, by1, bh = guiAxisRange(b, "Y")
+		end
+		if not ax0 or not bx0 or not ay0 or not by0 then
+			return false
+		end
+		if (aw or 0) <= 0 or (ah or 0) <= 0 or (bw or 0) <= 0 or (bh or 0) <= 0 then
+			return false
+		end
+		return ax0 < bx1 and bx0 < ax1 and ay0 < by1 and by0 < ay1
+	end)
+	return ok and hit == true
+end
+
+-- NewMeter.NewMeter is often full-size chrome (always "touching").
+-- GreenWindow is the thin green band. Prefer the smaller usable frame.
+local function pickGreenTarget(greenNew, greenWindow)
+	local function usable(g)
+		if not g or not g:IsA("GuiObject") then
+			return false
+		end
+		local _, _, w = guiAxisRange(g, "X")
+		local _, _, h = guiAxisRange(g, "Y")
+		if not w or not h then
+			return false
+		end
+		return w < 0.92 or h < 0.92
+	end
+	if usable(greenWindow) then
+		return greenWindow, "GreenWindow"
+	end
+	if usable(greenNew) then
+		return greenNew, "NewMeter"
+	end
+	if greenWindow then
+		return greenWindow, "GreenWindow"
+	end
+	return greenNew, greenNew and "NewMeter" or "none"
+end
+
+local function frameDebug(obj)
+	if not obj then
+		return "nil"
+	end
+	local x0, x1 = guiAxisRange(obj, "X")
+	local y0, y1 = guiAxisRange(obj, "Y")
+	return string.format(
+		"%s class=%s parent=%s x=%.3f..%.3f y=%.3f..%.3f Size=%s Pos=%s Anchor=%s",
+		obj.Name,
+		obj.ClassName,
+		obj.Parent and obj.Parent.Name or "nil",
+		x0 or -1,
+		x1 or -1,
+		y0 or -1,
+		y1 or -1,
+		tostring(obj.Size),
+		tostring(obj.Position),
+		tostring(obj.AnchorPoint)
+	)
 end
 
 local function setupSilentVision()
@@ -475,66 +940,125 @@ local function setupSilentVision()
 
 	if not Toggles.SilentVision.Value then
 		silentVisionHolding = false
-		silentVisionBarPositionResetDone = false
+		resetSilentVisionShot()
+		print("[SV] disabled")
 		return
 	end
 
-	silentVisionBarPositionResetDone = false
-	local lastBlockTime = 0
-	local lastHolding = false
+	resetSilentVisionShot()
+	print("[SV] enabled (2D UDim touch, skip idle overlap)")
 
+	-- Heartbeat matches the original working silent vision.
 	silentVisionConnection = RunService.Heartbeat:Connect(function()
 		if Library.Unloaded or not Toggles.SilentVision.Value then return end
 
 		local char = LocalPlayer.Character
 		if not char then return end
 
-		local shotMeter = char:FindFirstChild("ShotMeterUI", true)
-		if not shotMeter or not shotMeter.Enabled then return end
+		local ui, bar, greenNew, greenWindow = getShotMeterParts(char)
+		applyMeterColors()
 
-		local newMeter = shotMeter:FindFirstChild("NewMeter")
-		if not newMeter then return end
-
-		local greenWindow = newMeter:FindFirstChild("NewMeter")
-		local bar = newMeter:FindFirstChild("Bar") or newMeter:FindFirstChild("Bar", true) or shotMeter:FindFirstChild("Bar", true)
-		if not greenWindow or not bar then return end
-
-		if not silentVisionHolding then
-			silentVisionBarPositionResetDone = false
-			pcall(function()
-				if bar:IsA("GuiObject") then
-					bar.Position = UDim2.new(0.5, 0, 0.996999979, 0)
-				end
-			end)
+		local action = tostring(char:GetAttribute("Action") or ""):lower()
+		local shooting = silentVisionHolding or action:find("shoot", 1, true) ~= nil
+		if not shooting then
+			resetSilentVisionShot()
+			silentVisionStarted = false
+			return
+		end
+		if silentVisionReleased then
 			return
 		end
 
-		if not silentVisionBarPositionResetDone then
-			silentVisionBarPositionResetDone = true
+		local now = tick()
+		local doPrint = (now - silentVisionDebugAt) >= 0.1
+		if doPrint then
+			silentVisionDebugAt = now
+		end
+
+		if ui and ui:IsA("BillboardGui") and ui.Enabled == false then
+			if doPrint then print("[SV] ShotMeterUI disabled") end
 			return
 		end
 
-		local barPos   = bar.AbsolutePosition
-		local barSize  = bar.AbsoluteSize
-		local gwPos    = greenWindow.AbsolutePosition
-		local gwSize   = greenWindow.AbsoluteSize
+		if not bar then
+			if doPrint then print("[SV] no Bar | ui=", ui and ui:GetFullName() or "nil") end
+			return
+		end
 
-		local overlaps = not (
-			(barPos.X + barSize.X) < gwPos.X or
-			barPos.X > (gwPos.X + gwSize.X) or
-			(barPos.Y + barSize.Y) < gwPos.Y or
-			barPos.Y > (gwPos.Y + gwSize.Y)
-		)
+		local green, greenName = pickGreenTarget(greenNew, greenWindow)
+		if not green then
+			if doPrint then print("[SV] no green |", frameDebug(bar)) end
+			return
+		end
 
-		if overlaps and (not lastHolding or tick() - lastBlockTime > 0.15) then
-			lastHolding = true
-			lastBlockTime = tick()
-			fireAction(false)
+		if silentVisionShotAt == 0 then
+			silentVisionShotAt = now
+			silentVisionIdleSize = bar.Size
+			silentVisionIdlePos = bar.Position
+			print("[SV] shot start green=", greenName, "idle Size=", tostring(bar.Size), "Pos=", tostring(bar.Position))
+		end
+
+		local touching = framesTouchUDim(bar, green, ui)
+		local pastDelay = (now - silentVisionShotAt) >= SILENT_VISION_MIN_DELAY
+		local moved = false
+		if silentVisionIdleSize and silentVisionIdlePos then
+			moved = bar.Size ~= silentVisionIdleSize or bar.Position ~= silentVisionIdlePos
+		end
+
+		-- Idle Bar/green are stored overlapping. Consume that first touch:
+		-- wait a short delay, then wait until they are NOT touching (fill reset).
+		if not silentVisionCleared then
+			if pastDelay and not touching then
+				silentVisionCleared = true
+				print("[SV] idle overlap cleared via", greenName, "moved=", moved)
+			elseif doPrint then
+				print(string.format(
+					"[SV] waiting idle clear | delay=%s touch=%s moved=%s green=%s",
+					tostring(pastDelay),
+					tostring(touching),
+					tostring(moved),
+					greenName
+				))
+				print("[SV] BAR", frameDebug(bar))
+				print("[SV] GRN", frameDebug(green))
+			end
+			return
+		end
+
+		if doPrint then
+			print(string.format("[SV] armed touch=%s green=%s", tostring(touching), greenName))
+			print("[SV] BAR", frameDebug(bar))
+			print("[SV] GRN", frameDebug(green))
+		end
+
+		if touching then
+			silentVisionReleased = true
+			print("[SV] RELEASE 2nd touch on", greenName)
+			releaseShot()
 		end
 	end)
 end
 
 Toggles.SilentVision:OnChanged(setupSilentVision)
+
+if not meterColorConn then
+	meterColorConn = RunService.Heartbeat:Connect(function()
+		if Library.Unloaded then return end
+		if Toggles.MeterRecolor and Toggles.MeterRecolor.Value then
+			applyMeterColors()
+		end
+	end)
+end
+
+if Options.MeterFillColor then
+	Options.MeterFillColor:OnChanged(applyMeterColors)
+end
+if Options.MeterGreenColor then
+	Options.MeterGreenColor:OnChanged(applyMeterColors)
+end
+if Toggles.MeterRecolor then
+	Toggles.MeterRecolor:OnChanged(applyMeterColors)
+end
 
 -- ============================
 -- DESYNC LOGIC (real method)
@@ -752,22 +1276,67 @@ local function listUnlockItems(category, filter)
 	return names
 end
 
-local function getSlotInventory(data)
-	data = data or _G.PlayerData
+local function gameGlobal()
+	local ok, renv = pcall(function()
+		return getrenv()
+	end)
+	if ok and type(renv) == "table" and type(renv._G) == "table" then
+		return renv._G
+	end
+	return _G
+end
+
+local function getSlotFromData(data)
 	if type(data) ~= "table" or type(data.Slots) ~= "table" then
 		return nil
 	end
-	local slot = data.Slots[tostring(data.CurrentSlot)] or data.Slots[data.CurrentSlot]
+	local cur = data.CurrentSlot
+	local slot = data.Slots[tostring(cur)] or data.Slots[cur]
+	if type(slot) == "table" then
+		if data.Slots[tostring(cur)] == nil then
+			data.Slots[tostring(cur)] = slot
+		end
+		return slot
+	end
+	return nil
+end
+
+local function getSlotInventory(data)
+	local slot = getSlotFromData(data)
 	return slot and slot.Inventory or nil
 end
 
+local function ensurePlayerData()
+	local g = gameGlobal()
+	if type(g.PlayerData) == "table" then
+		return g.PlayerData
+	end
+	if type(_G.PlayerData) == "table" then
+		g.PlayerData = _G.PlayerData
+		return _G.PlayerData
+	end
+	pcall(function()
+		local getData = ReplicatedStorage:FindFirstChild("GetData")
+		if getData then
+			local pd = getData:InvokeServer()
+			g.PlayerData = pd
+			_G.PlayerData = pd
+		end
+	end)
+	return g.PlayerData or _G.PlayerData
+end
+
 local function injectOwnedIntoData(data)
+	data = data or ensurePlayerData()
 	local inv = getSlotInventory(data)
-	if not inv then return 0 end
+	if type(inv) ~= "table" then
+		return 0
+	end
+
 	local stamped = 0
 	for folderName, dataKey in pairs(INV_DATA_KEY) do
 		local folder = getUnlockFolder(folderName)
-		local bucket = inv[dataKey] or inv[folderName]
+		local bucket = inv[dataKey]
 		if folder and type(bucket) == "table" then
 			if type(bucket.Owned) ~= "table" then
 				bucket.Owned = {}
@@ -778,45 +1347,20 @@ local function injectOwnedIntoData(data)
 				end
 				bucket.Owned[item.Name] = true
 			end
-			local eq = spoofedEquipped[folderName] or spoofedEquipped[dataKey]
-			if eq then
-				bucket.Equipped = eq
-			end
+		end
+	end
+	for cat, asset in pairs(spoofedEquipped) do
+		local key = INV_DATA_KEY[cat] or cat
+		if inv[key] and type(asset) == "string" then
+			inv[key].Equipped = asset
 		end
 	end
 	return stamped
 end
 
-local function currentInventoryCategory()
-	local ok, name = pcall(function()
-		local gui = LocalPlayer.PlayerGui:FindFirstChild("InventoryGUI")
-		local frame = gui and gui:FindFirstChild("Inventory") and gui.Inventory:FindFirstChild("Frame")
-		local header = frame and frame:FindFirstChild("Header")
-		return header and header.Text or nil
-	end)
-	if ok and type(name) == "string" and name ~= "" and INV_DATA_KEY[name] then
-		return name
-	end
-	return "Shirts"
-end
-
-local function refreshInventoryUi(category)
-	category = category or currentInventoryCategory()
-	if type(_G.AddItems) == "function" then
-		pcall(_G.AddItems, category)
-	end
-end
-
-local function openGameInventory()
-	local gui = LocalPlayer.PlayerGui:FindFirstChild("InventoryGUI")
-	if not gui then
-		Library:Notify("InventoryGUI not loaded yet")
-		return
-	end
-	if gui:IsA("LayerCollector") then
-		gui.Enabled = true
-	end
-end
+local originalAddItems = nil
+local addItemsWrapper = nil
+local inventoryKeepAlive = nil
 
 local function clearUnlockTagged(char, category)
 	if not char then return end
@@ -839,34 +1383,19 @@ local function applyShirtOrPants(char, category, src)
 			inst:Destroy()
 		end
 	end
+	src.Archivable = true
 	local clone = src:Clone()
 	clone:SetAttribute("VampUnlock", category)
+	clone.Name = src.Name
 	clone.Parent = char
 end
 
 local function applyAccessory(char, category, src)
-	local hum = char:FindFirstChildOfClass("Humanoid")
-	if not hum then return end
-	if category == "Hats" or category == "Hairs" or category == "Facewear" then
-		clearUnlockTagged(char, category)
-		-- also strip same accessory type already on the character
-		for _, acc in ipairs(char:GetChildren()) do
-			if acc:IsA("Accessory") then
-				local aType = acc.AccessoryType
-				if category == "Hats" and (aType == Enum.AccessoryType.Hat or aType == Enum.AccessoryType.Hair) then
-					-- keep hair if we are swapping hats only
-				end
-			end
-		end
-	end
+	clearUnlockTagged(char, category)
+	src.Archivable = true
 	local clone = src:Clone()
 	clone:SetAttribute("VampUnlock", category)
-	pcall(function()
-		hum:AddAccessory(clone)
-	end)
-	if not clone.Parent then
-		clone.Parent = char
-	end
+	clone.Parent = char
 end
 
 local function applyFacePaint(char, src)
@@ -884,27 +1413,99 @@ local function applyFacePaint(char, src)
 	clone.Face = Enum.NormalId.Front
 end
 
+local function findBannerGui(char)
+	char = char or LocalPlayer.Character
+	if char then
+		local banner = char:FindFirstChild("PlayerBanner", true)
+		if banner then
+			return banner
+		end
+	end
+	for _, gui in ipairs(LocalPlayer.PlayerGui:GetDescendants()) do
+		if gui.Name == "PlayerBanner" then
+			return gui
+		end
+	end
+	return nil
+end
+
+local function applyBanner(char, src)
+	if not src or not src:IsA("ImageLabel") then
+		return
+	end
+	local banner = findBannerGui(char)
+	if not banner then
+		return
+	end
+	local function paint(obj)
+		if obj and (obj:IsA("ImageLabel") or obj:IsA("ImageButton")) then
+			obj.Image = src.Image
+			if src.ImageColor3 then
+				obj.ImageColor3 = src.ImageColor3
+			end
+		end
+	end
+	paint(banner)
+	local bg = banner:FindFirstChild("Background")
+	paint(bg)
+	if bg then
+		paint(bg:FindFirstChild("Banner"))
+	end
+	paint(banner:FindFirstChild("Banner", true))
+	local strokeColor = nil
+	pcall(function()
+		local gs = require(ReplicatedStorage:WaitForChild("GameSettings"))
+		local info = gs and gs.Banners and gs.Banners[src.Name]
+		if info then
+			strokeColor = info.StrokeColor
+		end
+	end)
+	if strokeColor then
+		local stroke = (bg and bg:FindFirstChildWhichIsA("UIStroke")) or banner:FindFirstChildWhichIsA("UIStroke", true)
+		if stroke then
+			stroke.Color = strokeColor
+		end
+	end
+end
+
 local function applyShoes(char, src)
 	clearUnlockTagged(char, "Shoes")
+	for _, name in ipairs({ "LeftFoot", "RightFoot", "LowerTorso" }) do
+		local part = char:FindFirstChild(name)
+		if part then
+			for _, child in ipairs(part:GetChildren()) do
+				if child:GetAttribute("VampUnlock") == "Shoes" then
+					child:Destroy()
+				end
+			end
+		end
+	end
+
+	src.Archivable = true
 	local clone = src:Clone()
 	clone:SetAttribute("VampUnlock", "Shoes")
-	clone.CanCollide = false
-	clone.Massless = true
+	clone.Name = src.Name
+	if clone:IsA("BasePart") then
+		clone.Anchored = false
+		clone.CanCollide = false
+		clone.Massless = true
+	end
 	clone.Parent = char
 
-	local motor = clone:FindFirstChildOfClass("Motor6D")
-	local left = char:FindFirstChild("LeftFoot")
-	local right = char:FindFirstChild("RightFoot")
 	local lower = char:FindFirstChild("LowerTorso")
-	local attach = left or right or lower
+	local left = char:FindFirstChild("LeftFoot")
+	local attach = lower or left
+	local motor = clone:FindFirstChildOfClass("Motor6D")
 	if motor and attach then
 		motor.Part0 = attach
 		motor.Part1 = clone
-	elseif attach then
+		motor.Parent = clone
+	elseif attach and clone:IsA("BasePart") then
 		local weld = Instance.new("Weld")
+		weld.Name = "ShoeWeld"
 		weld.Part0 = attach
 		weld.Part1 = clone
-		weld.C0 = CFrame.new()
+		weld.C0 = CFrame.new(0, -0.07, -0.076)
 		weld.Parent = clone
 	end
 end
@@ -927,12 +1528,35 @@ local function wearUnlockItem(category, itemName, silent)
 	end
 
 	local ok = pcall(function()
+		if category == "VFX" or category == "GreenVFX" then
+			clearUnlockTagged(char, "VFX")
+			clearUnlockTagged(char, "GreenVFX")
+			pcall(function()
+				LocalPlayer:SetAttribute("RandomVFX", itemName)
+			end)
+			return
+		end
+		if category == "Banners" or category == "Banner" then
+			applyBanner(char, src)
+			task.spawn(function()
+				for _ = 1, 8 do
+					task.wait(0.35)
+					if Library.Unloaded then
+						return
+					end
+					applyBanner(LocalPlayer.Character, src)
+				end
+			end)
+			return
+		end
 		if src:IsA("Shirt") or src:IsA("Pants") then
 			applyShirtOrPants(char, category, src)
 		elseif src:IsA("Accessory") then
 			applyAccessory(char, category, src)
 		elseif src:IsA("Decal") then
 			applyFacePaint(char, src)
+		elseif src:IsA("ImageLabel") or src:IsA("ImageButton") then
+			applyBanner(char, src)
 		elseif src:IsA("BasePart") then
 			applyShoes(char, src)
 		else
@@ -969,26 +1593,48 @@ local function handleInventoryEquipPayload(payload)
 		return
 	end
 	local wearCat = category == "GreenVFX" and "VFX" or category
+	if wearCat == "Banner" then
+		wearCat = "Banners"
+	end
 	spoofedEquipped[wearCat] = asset
 	spoofedEquipped[category] = asset
-	local inv = getSlotInventory()
+	local inv = getSlotInventory(ensurePlayerData())
 	local dataKey = INV_DATA_KEY[wearCat] or category
 	if inv and type(inv[dataKey]) == "table" then
 		inv[dataKey].Equipped = asset
+	end
+	if wearCat == "VFX" then
+		wornUnlocks.VFX = asset
+		pcall(function()
+			LocalPlayer:SetAttribute("RandomVFX", asset)
+		end)
+		return
 	end
 	wearUnlockItem(wearCat, asset, true)
 end
 
 local function wrapAddItems()
-	if addItemsWrapped then return end
-	if type(_G.AddItems) ~= "function" then return end
-	local original = _G.AddItems
-	_G.AddItems = function(category)
-		if inventoryUnlockOn then
-			injectOwnedIntoData(_G.PlayerData)
-		end
-		return original(category)
+	local g = gameGlobal()
+	local current = g.AddItems
+	if type(current) ~= "function" then
+		current = _G.AddItems
 	end
+	if type(current) ~= "function" then
+		return
+	end
+	if addItemsWrapper and current == addItemsWrapper then
+		return
+	end
+	originalAddItems = current
+	addItemsWrapper = function(category)
+		if inventoryUnlockOn then
+			pcall(injectOwnedIntoData, ensurePlayerData())
+		end
+		-- Open/Close only tweens the UI if AddItems returns. Never throw.
+		pcall(originalAddItems, category)
+	end
+	g.AddItems = addItemsWrapper
+	_G.AddItems = addItemsWrapper
 	addItemsWrapped = true
 end
 
@@ -1000,10 +1646,6 @@ local function installInventoryHooks()
 	local inventoryRemote = remotes and remotes:FindFirstChild("Server") and remotes.Server:FindFirstChild("Inventory")
 	local getData = ReplicatedStorage:FindFirstChild("GetData")
 
-	local function shouldIntercept(self)
-		return inventoryUnlockOn and typeof(self) == "Instance"
-	end
-
 	pcall(function()
 		if typeof(hookmetamethod) ~= "function" or typeof(getnamecallmethod) ~= "function" then
 			return
@@ -1011,13 +1653,16 @@ local function installInventoryHooks()
 		local old
 		local handler = function(self, ...)
 			local method = getnamecallmethod()
-			if shouldIntercept(self) then
+			if inventoryUnlockOn and typeof(self) == "Instance" then
 				if inventoryRemote and self == inventoryRemote and method == "FireServer" then
 					handleInventoryEquipPayload((...))
 				elseif getData and self == getData and method == "InvokeServer" then
 					local result = old(self, ...)
 					if inventoryUnlockOn and typeof(result) == "table" then
 						injectOwnedIntoData(result)
+						local g = gameGlobal()
+						g.PlayerData = result
+						_G.PlayerData = result
 					end
 					return result
 				end
@@ -1035,19 +1680,140 @@ local function setInventoryUnlock(on)
 	inventoryUnlockOn = on
 	wrapAddItems()
 	installInventoryHooks()
+	if inventoryKeepAlive then
+		pcall(task.cancel, inventoryKeepAlive)
+		inventoryKeepAlive = nil
+	end
 	if on then
-		if type(_G.PlayerData) ~= "table" then
-			pcall(function()
-				_G.PlayerData = ReplicatedStorage:WaitForChild("GetData"):InvokeServer()
-			end)
-		end
+		ensurePlayerData()
 		local stamped = injectOwnedIntoData(_G.PlayerData)
-		refreshInventoryUi()
-		Library:Notify("Inventory unlocked — open Inventory and equip. Stamped " .. tostring(stamped) .. " items")
+		inventoryKeepAlive = task.spawn(function()
+			while inventoryUnlockOn and not Library.Unloaded do
+				wrapAddItems()
+				injectOwnedIntoData(_G.PlayerData)
+				task.wait(1)
+			end
+		end)
+		Library:Notify("Owned spoof on (" .. tostring(stamped) .. "). Open inventory yourself.")
 	else
-		Library:Notify("Inventory unlock off. Reopen inventory to see real owned items.")
+		Library:Notify("Inventory unlock off.")
 	end
 end
+
+local greenVFXOriginals = {}
+local greenVFXHookedFns = {}
+local greenVFXOurConn = nil
+local greenVFXEvent = nil
+
+local function getEquippedVFXName()
+	local name = spoofedEquipped.VFX or spoofedEquipped.GreenVFX or wornUnlocks.VFX
+	if type(name) ~= "string" or name == "" or name == "None" or name == "NONE" then
+		local inv = getSlotInventory(ensurePlayerData())
+		local bucket = inv and (inv.GreenVFX or inv.VFX)
+		name = bucket and bucket.Equipped
+	end
+	if type(name) ~= "string" or name == "" or name == "None" or name == "NONE" then
+		return nil
+	end
+	local folder = Assets and Assets:FindFirstChild("VFX")
+	if folder and not folder:FindFirstChild(name) then
+		return nil
+	end
+	return name
+end
+
+local function rewriteGreenVFXPayload(payload)
+	if typeof(payload) ~= "table" then
+		return payload
+	end
+	local vfx = getEquippedVFXName()
+	if not vfx then
+		return payload
+	end
+	local copy = {}
+	for k, v in pairs(payload) do
+		copy[k] = v
+	end
+	copy.PlayerData = vfx
+	return copy
+end
+
+local function dispatchGreenVFX(payload)
+	local vfx = getEquippedVFXName()
+	local data = rewriteGreenVFXPayload(payload)
+	if #greenVFXOriginals > 0 then
+		for _, fn in ipairs(greenVFXOriginals) do
+			pcall(fn, data)
+		end
+		return
+	end
+	if vfx and typeof(firesignal) == "function" and greenVFXEvent then
+		if typeof(payload) == "table" and payload.PlayerData == vfx then
+			return
+		end
+		pcall(firesignal, greenVFXEvent.OnClientEvent, data)
+	end
+end
+
+local function harvestGreenVFXConnections(ev)
+	if typeof(getconnections) ~= "function" then
+		return
+	end
+	for _, conn in ipairs(getconnections(ev.OnClientEvent)) do
+		local fn = conn.Function
+		if typeof(fn) == "function" and fn ~= dispatchGreenVFX and not greenVFXHookedFns[fn] then
+			greenVFXHookedFns[fn] = true
+			table.insert(greenVFXOriginals, fn)
+			pcall(function()
+				conn:Disable()
+			end)
+		end
+	end
+end
+
+local function installGreenVFXHook()
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local client = remotes and remotes:FindFirstChild("Client")
+	local ev = client and client:FindFirstChild("GreenVFX")
+	if not ev then
+		return
+	end
+	greenVFXEvent = ev
+	harvestGreenVFXConnections(ev)
+	if not greenVFXOurConn then
+		greenVFXOurConn = ev.OnClientEvent:Connect(dispatchGreenVFX)
+	end
+	pcall(function()
+		local mod = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("GreenVFX"))
+		if type(mod) == "table" and type(mod.ActivateVFX) == "function" and not mod._vampHooked then
+			local old = mod.ActivateVFX
+			mod.ActivateVFX = function(self, p5, p6)
+				return old(self, p5, getEquippedVFXName() or p6)
+			end
+			mod._vampHooked = true
+		end
+	end)
+	pcall(function()
+		local vfx = getEquippedVFXName()
+		if vfx then
+			LocalPlayer:SetAttribute("RandomVFX", vfx)
+		end
+	end)
+end
+
+task.spawn(function()
+	for _ = 1, 40 do
+		if Library.Unloaded then
+			return
+		end
+		installGreenVFXHook()
+		task.wait(0.5)
+	end
+	while not Library.Unloaded do
+		installGreenVFXHook()
+		task.wait(2)
+	end
+end)
 
 local function refreshUnlockDropdown()
 	if not Options.UnlockItem then return end
@@ -1060,41 +1826,16 @@ local function refreshUnlockDropdown()
 end
 
 local UnlockGroup = Tabs.Unlock:AddLeftGroupbox("Inventory Unlock")
-UnlockGroup:AddLabel("Dumps every cosmetic into your real inventory as Owned.")
-UnlockGroup:AddLabel("Then equip them from the game inventory like normal.")
+UnlockGroup:AddLabel("Marks every cosmetic Owned in PlayerData.")
+UnlockGroup:AddLabel("Open inventory yourself and equip from there.")
 UnlockGroup:AddToggle("InventoryUnlock", {
 	Text = "Unlock All In Inventory",
 	Default = false,
-	Tooltip = "Spoofs Owned on _G.PlayerData so AddItems lists everything",
+	Tooltip = "Spoofs Owned only. Does not open or rebuild the inventory UI.",
 })
 UnlockGroup:AddToggle("UnlockPersist", {
 	Text = "Reapply worn items on respawn",
 	Default = true,
-})
-UnlockGroup:AddButton({
-	Text = "Open Game Inventory",
-	Func = function()
-		if not inventoryUnlockOn then
-			setInventoryUnlock(true)
-			if Toggles.InventoryUnlock then
-				pcall(function() Toggles.InventoryUnlock:SetValue(true) end)
-			end
-		else
-			injectOwnedIntoData(_G.PlayerData)
-		end
-		openGameInventory()
-		task.defer(function()
-			refreshInventoryUi("Shirts")
-		end)
-	end,
-})
-UnlockGroup:AddButton({
-	Text = "Refresh Inventory List",
-	Func = function()
-		injectOwnedIntoData(_G.PlayerData)
-		refreshInventoryUi()
-		Library:Notify("Refreshed " .. currentInventoryCategory())
-	end,
 })
 
 Toggles.InventoryUnlock:OnChanged(setInventoryUnlock)
@@ -1647,6 +2388,14 @@ LocalPlayer.CharacterAdded:Connect(function(char)
 			reapplyWornUnlocks()
 		end)
 	end
+
+	task.delay(1, function()
+		if Library.Unloaded then return end
+		if Options.FakeLogo and Options.FakeLogo.Value ~= "None" then
+			applyFakeLogo(Options.FakeLogo.Value)
+			setupFakeLogoLoop()
+		end
+	end)
 end)
 
 -- ============================
@@ -1656,6 +2405,9 @@ end)
 Library:OnUnload(function()
 	if walkspeedLoopConnection then walkspeedLoopConnection:Disconnect() end
 	for _, c in ipairs(walkspeedPropertyConnections) do pcall(function() c:Disconnect() end) end
+	if greenVFXOurConn then greenVFXOurConn:Disconnect() end
+	if roleLogoConn then roleLogoConn:Disconnect() end
+	clearVampRoleLogo(LocalPlayer.Character)
 	if silentVisionConnection then silentVisionConnection:Disconnect() end
 	for _, c in ipairs(silentVisionInputConnections) do pcall(function() c:Disconnect() end) end
 	if l3FireConnection then l3FireConnection:Disconnect() end
@@ -1665,6 +2417,7 @@ Library:OnUnload(function()
 	stopDesyncLoops()
 	destroyDesyncGhost()
 	if fpsBoostConn then fpsBoostConn:Disconnect() end
+	if meterColorConn then meterColorConn:Disconnect() end
 	if lightingSnapshot then restoreLightingBase() end
 	pcall(function()
 		settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic
